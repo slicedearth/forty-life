@@ -29,8 +29,8 @@ jobs:
         run: npm ci
       - name: Audit dependencies
         run: npm audit
-      - name: Run unit and security tests
-        run: npm test
+      - name: Run unit and security tests with core coverage
+        run: npm run test:coverage -- --maxWorkers=1
       - name: Run type and Svelte checks
         run: npm run check
       - name: Build production application

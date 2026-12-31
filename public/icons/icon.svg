@@ -1,26 +1,22 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Forty Life">
-  <rect width="512" height="512" fill="#08090c" />
-  <path d="M48 256A208 208 0 0 1 256 48" fill="none" stroke="#dc3c32" stroke-width="22" />
-  <path d="M256 48a208 208 0 0 1 208 208" fill="none" stroke="#d97728" stroke-width="22" />
-  <path d="M464 256a208 208 0 0 1-208 208" fill="none" stroke="#2f9953" stroke-width="22" />
-  <path d="M256 464A208 208 0 0 1 48 256" fill="none" stroke="#3374dc" stroke-width="22" />
-  <circle cx="256" cy="256" r="166" fill="#12151a" stroke="#55c1e0" stroke-width="5" />
-  <text
-    x="256"
-    y="286"
-    fill="#f8fafc"
-    font-family="Arial, Helvetica, sans-serif"
-    font-size="190"
-    font-weight="800"
-    text-anchor="middle"
-  >40</text>
-  <text
-    x="256"
-    y="352"
-    fill="#55c1e0"
-    font-family="Arial, Helvetica, sans-serif"
-    font-size="42"
-    font-weight="700"
-    text-anchor="middle"
-  >LIFE</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Forty Life">
+  <g stroke="#131115" stroke-width="5" stroke-linejoin="round">
+    <g transform="rotate(-18 64 86)">
+      <rect x="21" y="12" width="65" height="92" rx="8" fill="#dfaa59"/>
+      <rect x="30" y="21" width="47" height="74" rx="3" fill="#392835" stroke="none"/>
+    </g>
+    <g transform="rotate(18 64 86)">
+      <rect x="42" y="12" width="65" height="92" rx="8" fill="#ffe1a0"/>
+      <rect x="51" y="21" width="47" height="74" rx="3" fill="#392835" stroke="none"/>
+    </g>
+    <path d="M64 119 15 70V52l16-16h21l12 12 12-12h21l16 16v18Z" fill="#ef524d" stroke-width="10" paint-order="stroke"/>
+  </g>
+  <path fill="#ff8270" d="M15 52 31 36h21L39 62Z"/>
+  <path fill="#ffb38e" d="M31 36h21l12 12-25 14Z"/>
+  <path fill="#fa695a" d="M39 62 64 48l25 14-25 57Z"/>
+  <path fill="#ba223e" d="m15 70 24-8 25 57Z"/>
+  <path fill="#891d3b" d="m113 70-24-8-25 57Z"/>
+  <path fill="#d53345" d="m64 48 25 14-25 57Z"/>
+  <path fill="#ff9377" d="M64 48 76 36h21l-8 26Z"/>
+  <path fill="#fa695a" d="m89 62 8-26 16 16Z"/>
+  <path fill="#fff4ce" d="m40 44 4 10 10 4-10 4-4 11-4-11-10-4 10-4Z"/>
 </svg>

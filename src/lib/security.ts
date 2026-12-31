@@ -10,7 +10,8 @@ export function normalizeScryfallImageUrl(value: unknown): string | null {
 
   try {
     const url = new URL(value)
-    return url.protocol === 'https:' && url.hostname === 'cards.scryfall.io' ? url.href : null
+    return url.origin === 'https://cards.scryfall.io' && !url.username && !url.password &&
+      url.href.length <= 2048 ? url.href : null
   } catch {
     return null
   }
