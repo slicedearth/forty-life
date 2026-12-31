@@ -7,13 +7,22 @@ const MAX_RESULTS = 12
 const MAX_CACHE_ENTRIES = 40
 const responseCache = new Map<string, CommanderCard[]>()
 
+interface ScryfallImageUris {
+  art_crop?: string
+}
+
+interface ScryfallFace {
+  oracle_text?: string
+  image_uris?: ScryfallImageUris
+}
+
 interface ScryfallCard {
   name: string
   type_line?: string
   oracle_text?: string
   keywords?: string[]
-  image_uris?: { art_crop?: string }
-  card_faces?: { oracle_text?: string; image_uris?: { art_crop?: string } }[]
+  image_uris?: ScryfallImageUris
+  card_faces?: ScryfallFace[]
 }
 
 function extractImage(card: ScryfallCard): string | null {
@@ -47,30 +56,81 @@ function detectPartnering(card: ScryfallCard): { partnerMode: PartnerMode; partn
 
 function toCommanderCard(card: ScryfallCard): CommanderCard | null {
   const imageUrl = extractImage(card)
-  if (!imageUrl || typeof card.name !== 'string' || !card.name.trim()) return null
+  if (!imageUrl || imageUrl.length > 2048 || !card.name.trim()) return null
   const { partnerMode, partnerWithName } = detectPartnering(card)
-  return { name: card.name.slice(0, 200), imageUrl, partnerMode, partnerWithName }
+  return { name: card.name.trim().slice(0, 200), imageUrl, partnerMode, partnerWithName: partnerWithName?.slice(0, 200) ?? null }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isOptionalString(value: unknown): value is string | undefined {
+  return value === undefined || typeof value === 'string'
+}
+
+function isImageUris(value: unknown): value is ScryfallImageUris | undefined {
+  return value === undefined || (isRecord(value) && isOptionalString(value.art_crop))
+}
+
+function isFace(value: unknown): value is ScryfallFace {
+  return isRecord(value) && isOptionalString(value.oracle_text) && isImageUris(value.image_uris)
+}
+
+function isKeywords(value: unknown): value is string[] | undefined {
+  return value === undefined || (Array.isArray(value) && value.every(keyword => typeof keyword === 'string'))
+}
+
+function isFaces(value: unknown): value is ScryfallFace[] | undefined {
+  return value === undefined || (Array.isArray(value) && value.every(isFace))
 }
 
 function parseCard(value: unknown): ScryfallCard | null {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null
-  const card = value as Record<string, unknown>
-  if (typeof card.name !== 'string') return null
-  return card as unknown as ScryfallCard
+  if (!isRecord(value) || typeof value.name !== 'string' || !value.name.trim()
+    || !isOptionalString(value.type_line) || !isOptionalString(value.oracle_text)
+    || !isKeywords(value.keywords) || !isImageUris(value.image_uris) || !isFaces(value.card_faces)) return null
+  return {
+    name: value.name,
+    type_line: value.type_line,
+    oracle_text: value.oracle_text,
+    keywords: value.keywords,
+    image_uris: value.image_uris,
+    card_faces: value.card_faces,
+  }
 }
 
-async function fetchWithTimeout(url: string, signal?: AbortSignal): Promise<Response> {
+async function fetchJsonWithTimeout(url: string, signal?: AbortSignal): Promise<{
+  status: number
+  ok: boolean
+  payload: unknown
+}> {
+  signal?.throwIfAborted()
   const controller = new AbortController()
   const abort = () => controller.abort()
-  if (signal?.aborted) abort()
   signal?.addEventListener('abort', abort, { once: true })
   const timeout = setTimeout(abort, REQUEST_TIMEOUT_MS)
+  let rejectAbort!: () => void
+  const aborted = new Promise<never>((_, reject) => {
+    rejectAbort = () => reject(controller.signal.reason)
+    controller.signal.addEventListener('abort', rejectAbort, { once: true })
+  })
 
   try {
-    return await fetch(url, { signal: controller.signal })
+    // Retain cancellation through the body read, even if a transport ignores abort.
+    return await Promise.race([
+      (async () => {
+        const res = await fetch(url, { signal: controller.signal })
+        controller.signal.throwIfAborted()
+        const payload: unknown = res.ok ? await res.json() : null
+        controller.signal.throwIfAborted()
+        return { status: res.status, ok: res.ok, payload }
+      })(),
+      aborted,
+    ])
   } finally {
     clearTimeout(timeout)
     signal?.removeEventListener('abort', abort)
+    controller.signal.removeEventListener('abort', rejectAbort)
   }
 }
 
@@ -83,23 +143,30 @@ function cacheResults(key: string, results: CommanderCard[]): void {
 }
 
 async function searchCards(query: string, signal?: AbortSignal): Promise<CommanderCard[]> {
+  signal?.throwIfAborted()
   const url = `${API_BASE}/cards/search?q=${encodeURIComponent(query)}&unique=cards&order=name`
   const cached = responseCache.get(url)
   if (cached) return cached
 
-  const res = await fetchWithTimeout(url, signal)
+  const res = await fetchJsonWithTimeout(url, signal)
   if (res.status === 404) return []
   if (!res.ok) throw new Error(`Scryfall search failed with status ${res.status}`)
-  const payload: unknown = await res.json()
-  if (typeof payload !== 'object' || payload === null || !('data' in payload) || !Array.isArray(payload.data)) {
+  const payload = res.payload
+  if (!isRecord(payload) || !Array.isArray(payload.data)) {
     throw new Error('Scryfall returned an invalid search response')
   }
+  const names = new Set<string>()
   const results = payload.data
     .slice(0, MAX_RESULTS)
     .map(parseCard)
     .filter((card): card is ScryfallCard => card !== null)
     .map(toCommanderCard)
     .filter((card): card is CommanderCard => card !== null)
+    .filter(card => {
+      if (names.has(card.name)) return false
+      names.add(card.name)
+      return true
+    })
   cacheResults(url, results)
   return results
 }
@@ -148,10 +215,10 @@ export async function searchSecondaryCommander(
 }
 
 export async function fetchCardByExactName(name: string, signal?: AbortSignal): Promise<CommanderCard | null> {
-  const res = await fetchWithTimeout(`${API_BASE}/cards/named?exact=${encodeURIComponent(name)}`, signal)
+  const res = await fetchJsonWithTimeout(`${API_BASE}/cards/named?exact=${encodeURIComponent(name)}`, signal)
   if (res.status === 404) return null
   if (!res.ok) throw new Error(`Scryfall card lookup failed with status ${res.status}`)
-  const card = parseCard(await res.json())
+  const card = parseCard(res.payload)
   if (!card) throw new Error('Scryfall returned an invalid card response')
   return toCommanderCard(card)
 }

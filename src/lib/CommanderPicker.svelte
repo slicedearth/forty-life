@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy } from 'svelte'
-  import { CircleAlert, LoaderCircle, SearchX, X } from '@lucide/svelte'
+  import { CircleAlert, LoaderCircle, RefreshCw, SearchX, X } from '@lucide/svelte'
   import type { CommanderCard, PartnerMode } from './types'
   import {
     searchCommanders,
@@ -13,11 +13,12 @@
   interface Props {
     value: CommanderCard[]
     onChange: (cards: CommanderCard[]) => void
+    showDisclosure?: boolean
   }
 
-  const { value, onChange }: Props = $props()
+  const { value, onChange, showDisclosure = true }: Props = $props()
 
-  type SearchStatus = 'idle' | 'empty' | 'error'
+  type SearchStatus = 'idle' | 'empty' | 'error' | 'offline'
 
   const PARTNER_LABELS: Record<Exclude<PartnerMode, null>, string> = {
     partner: 'Partner',
@@ -51,6 +52,9 @@
   let secondaryDebounce: ReturnType<typeof setTimeout>
   let secondaryRequest = 0
   let secondaryController: AbortController | null = null
+  let selectionGeneration = 0
+  let selectionSnapshot: string | undefined
+  let destroyed = false
 
   const primary = $derived(value[0] ?? null)
   const secondary = $derived(value[1] ?? null)
@@ -61,37 +65,73 @@
   }
 
   $effect(() => {
+    const snapshot = selectionKey(value)
+    if (snapshot === selectionSnapshot) return
+    selectionSnapshot = snapshot
+    resetSelectionWork()
     primaryQuery = value[0]?.name ?? ''
     secondaryQuery = value[1]?.name ?? ''
-    primaryStatus = 'idle'
-    secondaryStatus = 'idle'
   })
 
-  function onPrimaryInput() {
+  function resetPrimarySearch() {
     clearTimeout(primaryDebounce)
+    primaryRequest++
     primaryController?.abort()
-    const request = ++primaryRequest
+    primaryController = null
+    primaryLoading = false
+    primarySuggestions = []
     primaryStatus = 'idle'
-    if (!primaryQuery.trim()) {
-      primarySuggestions = []
-      primaryLoading = false
-      return
-    }
+  }
+
+  function resetSecondarySearch() {
+    clearTimeout(secondaryDebounce)
+    secondaryRequest++
+    secondaryController?.abort()
+    secondaryController = null
+    secondaryLoading = false
+    secondarySuggestions = []
+    secondaryStatus = 'idle'
+  }
+
+  function resetSelectionWork() {
+    selectionGeneration++
+    resetPrimarySearch()
+    resetSecondarySearch()
+  }
+
+  function publishSelection(cards: CommanderCard[]) {
+    // Our own prop echo must not cancel the pairing lookup started by this selection.
+    selectionSnapshot = selectionKey(cards)
+    onChange(cards)
+  }
+
+  function selectionKey(cards: CommanderCard[]): string {
+    return JSON.stringify(cards.map(card => [card.name, card.imageUrl, card.partnerMode, card.partnerWithName]))
+  }
+
+  function onPrimaryInput() {
+    resetSelectionWork()
+    secondaryQuery = secondary?.name ?? ''
+    const request = primaryRequest
+    const query = primaryQuery
+    if (!query.trim()) return
     primaryLoading = true
     primaryDebounce = setTimeout(async () => {
+      if (destroyed || request !== primaryRequest) return
       const controller = new AbortController()
       primaryController = controller
+      const isCurrent = () => !destroyed && request === primaryRequest && !controller.signal.aborted
       try {
-        const results = await searchCommanders(primaryQuery, controller.signal)
-        if (request !== primaryRequest) return
+        const results = await searchCommanders(query, controller.signal)
+        if (!isCurrent()) return
         primarySuggestions = results
         primaryStatus = results.length > 0 ? 'idle' : 'empty'
       } catch {
-        if (request !== primaryRequest) return
+        if (!isCurrent()) return
         primarySuggestions = []
-        primaryStatus = 'error'
+        primaryStatus = navigator.onLine === false ? 'offline' : 'error'
       } finally {
-        if (request === primaryRequest) {
+        if (isCurrent()) {
           primaryLoading = false
           primaryController = null
         }
@@ -100,83 +140,70 @@
   }
 
   async function pickPrimary(card: CommanderCard) {
-    primaryController?.abort()
+    resetSelectionWork()
     primaryQuery = card.name
-    primaryRequest++
-    primarySuggestions = []
-    primaryStatus = 'idle'
     secondaryQuery = ''
-    secondarySuggestions = []
-    secondaryStatus = 'idle'
+    publishSelection([card])
+    if (destroyed) return
 
     if (card.partnerMode === 'partner-with' && card.partnerWithName) {
-      const request = ++secondaryRequest
-      secondaryController?.abort()
+      const generation = selectionGeneration
+      const request = secondaryRequest
       const controller = new AbortController()
       secondaryController = controller
       secondaryLoading = true
+      const isCurrent = () => !destroyed && generation === selectionGeneration
+        && request === secondaryRequest && !controller.signal.aborted
       try {
         const partner = await fetchCardByExactName(card.partnerWithName, controller.signal)
-        if (request !== secondaryRequest) return
+        if (!isCurrent()) return
         secondaryQuery = partner?.name ?? ''
         secondaryStatus = partner ? 'idle' : 'empty'
-        onChange(partner ? [card, partner] : [card])
+        if (partner) publishSelection([card, partner])
       } catch {
-        if (request !== secondaryRequest) return
+        if (!isCurrent()) return
         secondaryStatus = 'error'
-        onChange([card])
       } finally {
-        if (request === secondaryRequest) {
+        if (isCurrent()) {
           secondaryLoading = false
           secondaryController = null
         }
       }
-    } else {
-      onChange([card])
     }
   }
 
   function clearPrimary() {
-    primaryController?.abort()
-    secondaryController?.abort()
+    resetSelectionWork()
     primaryQuery = ''
-    primaryRequest++
-    primaryLoading = false
-    primarySuggestions = []
-    primaryStatus = 'idle'
     secondaryQuery = ''
-    secondarySuggestions = []
-    secondaryStatus = 'idle'
-    secondaryRequest++
-    onChange([])
+    publishSelection([])
   }
 
   function onSecondaryInput() {
-    clearTimeout(secondaryDebounce)
-    secondaryController?.abort()
-    const request = ++secondaryRequest
-    secondaryStatus = 'idle'
-    if (!secondaryQuery.trim() || !secondaryKind) {
-      secondarySuggestions = []
-      secondaryLoading = false
-      return
-    }
+    resetSecondarySearch()
+    const request = secondaryRequest
+    const generation = selectionGeneration
+    const query = secondaryQuery
+    if (!query.trim() || !secondaryKind) return
     const kind = secondaryKind
     secondaryLoading = true
     secondaryDebounce = setTimeout(async () => {
+      if (destroyed || generation !== selectionGeneration || request !== secondaryRequest) return
       const controller = new AbortController()
       secondaryController = controller
+      const isCurrent = () => !destroyed && generation === selectionGeneration
+        && request === secondaryRequest && !controller.signal.aborted
       try {
-        const results = await searchSecondaryCommander(kind, secondaryQuery, controller.signal)
-        if (request !== secondaryRequest) return
+        const results = await searchSecondaryCommander(kind, query, controller.signal)
+        if (!isCurrent()) return
         secondarySuggestions = results
         secondaryStatus = results.length > 0 ? 'idle' : 'empty'
       } catch {
-        if (request !== secondaryRequest) return
+        if (!isCurrent()) return
         secondarySuggestions = []
-        secondaryStatus = 'error'
+        secondaryStatus = navigator.onLine === false ? 'offline' : 'error'
       } finally {
-        if (request === secondaryRequest) {
+        if (isCurrent()) {
           secondaryLoading = false
           secondaryController = null
         }
@@ -185,28 +212,23 @@
   }
 
   function pickSecondary(card: CommanderCard) {
+    if (!primary) return
+    resetSelectionWork()
+    primaryQuery = primary.name
     secondaryQuery = card.name
-    secondaryRequest++
-    secondarySuggestions = []
-    secondaryStatus = 'idle'
-    if (primary) onChange([primary, card])
+    publishSelection([primary, card])
   }
 
   function clearSecondary() {
-    secondaryController?.abort()
+    resetSelectionWork()
+    primaryQuery = primary?.name ?? ''
     secondaryQuery = ''
-    secondaryRequest++
-    secondaryLoading = false
-    secondarySuggestions = []
-    secondaryStatus = 'idle'
-    if (primary) onChange([primary])
+    if (primary) publishSelection([primary])
   }
 
   onDestroy(() => {
-    clearTimeout(primaryDebounce)
-    clearTimeout(secondaryDebounce)
-    primaryController?.abort()
-    secondaryController?.abort()
+    destroyed = true
+    resetSelectionWork()
   })
 </script>
 
@@ -233,7 +255,8 @@
       />
       {#if primaryLoading}
         <LoaderCircle size={16} class="flex-shrink-0 animate-spin text-gray-500" aria-label="Searching" />
-      {:else if primaryQuery}
+      {/if}
+      {#if primaryQuery || primary}
         <button
           type="button"
           aria-label="Clear commander"
@@ -266,17 +289,18 @@
       </ul>
     {:else if primaryStatus === 'empty'}
       <p class="search-status text-white/45" role="status">
-        <SearchX size={14} strokeWidth={2.25} /> No valid commanders found
+        <SearchX size={14} strokeWidth={2.25} /> No commander art found
       </p>
-    {:else if primaryStatus === 'error'}
+    {:else if primaryStatus === 'offline' || primaryStatus === 'error'}
       <p class="search-status text-red-300" role="alert">
-        <CircleAlert size={14} strokeWidth={2.25} /> Scryfall is unavailable. Try again.
+        <CircleAlert size={14} strokeWidth={2.25} />
+        {primaryStatus === 'offline' ? 'Offline. Art search needs a connection.' : 'Scryfall is unavailable. Try again.'}
       </p>
     {/if}
   </div>
 
   {#if primary?.partnerMode === 'partner-with'}
-    <div class="flex items-center gap-2 pl-2 text-xs text-gray-400">
+    <div class="flex flex-wrap items-center gap-2 pl-2 text-xs text-gray-400">
       {#if secondaryLoading}
         Loading partner…
       {:else if secondary}
@@ -298,6 +322,14 @@
         <span class="flex items-center gap-1.5 text-red-300" role="alert">
           <CircleAlert size={13} strokeWidth={2.25} /> Paired commander unavailable
         </span>
+        <button
+          type="button"
+          aria-label="Retry pairing suggestion"
+          class="flex min-h-11 items-center gap-1.5 rounded-md px-2 text-accent hover:bg-white/10 focus-visible:outline-2 focus-visible:outline-accent"
+          onclick={() => { if (primary) void pickPrimary(primary) }}
+        >
+          <RefreshCw size={14} strokeWidth={2.25} /> Retry
+        </button>
       {/if}
     </div>
   {:else if secondaryKind}
@@ -349,14 +381,22 @@
         </ul>
       {:else if secondaryStatus === 'empty'}
         <p class="search-status pl-2 text-white/45" role="status">
-          <SearchX size={14} strokeWidth={2.25} /> No compatible commanders found
+          <SearchX size={14} strokeWidth={2.25} /> No pairing suggestions found
         </p>
-      {:else if secondaryStatus === 'error'}
+      {:else if secondaryStatus === 'offline' || secondaryStatus === 'error'}
         <p class="search-status pl-2 text-red-300" role="alert">
-          <CircleAlert size={14} strokeWidth={2.25} /> Scryfall is unavailable. Try again.
+          <CircleAlert size={14} strokeWidth={2.25} />
+          {secondaryStatus === 'offline' ? 'Offline. Art search needs a connection.' : 'Scryfall is unavailable. Try again.'}
         </p>
       {/if}
     </div>
+  {/if}
+
+  {#if showDisclosure}
+    <p class="text-xs text-white/70">
+      Search terms and browser request metadata go to Scryfall; art requests go to its image host.
+      <a href="https://scryfall.com/docs/api" target="_blank" rel="noopener noreferrer" class="underline hover:text-white focus-visible:outline-2 focus-visible:outline-accent">API details</a>
+    </p>
   {/if}
 </div>
 
