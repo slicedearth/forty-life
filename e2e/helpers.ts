@@ -12,6 +12,13 @@ export async function startGame(page: Page, playerCount = 4): Promise<void> {
   await expect(page.getByRole('toolbar', { name: 'Game controls' })).toBeVisible()
 }
 
+// Chromium refuses setViewportSize while the native window is in full screen.
+export async function exitFullscreenForResize(page: Page) {
+  if (!await page.evaluate(() => document.fullscreenEnabled)) return
+  await page.getByRole('button', { name: 'Exit full screen' }).click()
+  await expect(page.getByRole('button', { name: 'Enter full screen' })).toBeVisible()
+}
+
 export async function mockScryfall(page: Page): Promise<void> {
   await page.route('https://cards.scryfall.io/**', route => route.abort())
   await page.route('https://api.scryfall.com/**', async route => {

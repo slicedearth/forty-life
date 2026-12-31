@@ -1,10 +1,10 @@
-@import "tailwindcss";
+@import 'tailwindcss';
 
 @theme {
-  --color-bg: #08090c;
-  --color-surface: #15171c;
-  --color-accent: #22d3ee;
-  --color-accent-2: #f59e0b;
+  --color-bg: #101112;
+  --color-surface: #1b1d20;
+  --color-accent: #f4cd87;
+  --color-accent-2: #93d6bc;
 }
 
 html,
@@ -27,11 +27,6 @@ body {
   user-select: none;
 }
 
-button,
-input {
-  font: inherit;
-}
-
 button {
   cursor: pointer;
 }
@@ -42,6 +37,157 @@ button:disabled {
 
 input {
   user-select: text;
+}
+
+:root {
+  --line: #ffffff20;
+  --subtle: #afb1b6;
+  --display: Georgia, 'Times New Roman', serif;
+  --paper: #f9f5ec;
+  --hit: 44px;
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+.display {
+  font-family: var(--display);
+  color: var(--paper);
+}
+.hint {
+  color: var(--subtle);
+  font-size: 0.8125rem;
+}
+.field,
+.control,
+.primary,
+.tool {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  min-height: var(--hit);
+  min-width: 0;
+  background: #ffffff06;
+  padding: 0.55rem 0.8rem;
+  color: var(--paper);
+  font-size: 0.9375rem;
+}
+.field {
+  width: 100%;
+  font-size: 1rem;
+  background: #131517;
+}
+.control,
+.primary,
+.tool {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 0.55rem;
+  font-weight: 550;
+  overflow-wrap: anywhere;
+  transition:
+    background-color 120ms,
+    color 120ms,
+    border-color 120ms;
+}
+:is(.control, .primary, .tool) svg {
+  flex: none;
+}
+.tool {
+  width: var(--hit);
+  height: var(--hit);
+  padding: 0;
+  flex: none;
+}
+:is(.control, .tool):hover:not(:disabled) {
+  background-color: #ffffff12;
+  border-color: #ffffff45;
+}
+:is(.control, .tool)[aria-pressed='true'] {
+  color: var(--color-accent);
+  border-color: #f4cd8777;
+  background: #f4cd8715;
+}
+.primary {
+  background: #f4cd87;
+  color: #231a0e;
+  border-color: #ffdfa8;
+  font-weight: 700;
+}
+.primary:hover:not(:disabled) {
+  background: #ffdc9d;
+}
+:is(.primary, .tool, .control):disabled {
+  opacity: 0.42;
+}
+.primary:active,
+.control:active,
+.tool:active {
+  filter: brightness(0.9);
+}
+.segments {
+  display: flex;
+  gap: 4px;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #ffffff04;
+}
+.segments > button {
+  min-width: 0;
+  flex: 1;
+  min-height: var(--hit);
+  color: #c0c1c5;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 0.875rem;
+  font-weight: 550;
+  border-radius: 5px;
+  overflow-wrap: anywhere;
+}
+.segments button:hover {
+  background: #ffffff09;
+  color: white;
+}
+.segments > button:is([aria-pressed='true'], [aria-selected='true']) {
+  background: #f3ce861a;
+  box-shadow: inset 0 0 0 1px #f3ce8699;
+  color: var(--color-accent);
+}
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  min-width: 0;
+}
+.label {
+  display: block;
+  margin-bottom: 0.5rem;
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--paper);
+}
+.error {
+  color: #ffa999;
+  font-size: 0.875rem;
+}
+.rule {
+  padding-top: 1rem;
+  border-top: 1px solid var(--line);
+}
+input[type='range'] {
+  width: 100%;
+  min-height: 36px;
+  accent-color: var(--color-accent);
+}
+@media (max-width: 26rem) {
+  .segments > button {
+    font-size: 0.8125rem;
+  }
 }
 
 * {

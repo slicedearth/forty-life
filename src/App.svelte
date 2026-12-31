@@ -1,216 +1,430 @@
 <script lang="ts">
-  import { onMount } from 'svelte'
-  import { FilePlus2, Moon, RotateCcw, Sun, Undo2 } from '@lucide/svelte'
+  import { onMount, untrack } from 'svelte'
+  import { ChevronDown, ChevronUp } from '@lucide/svelte'
   import SetupScreen from './lib/SetupScreen.svelte'
-  import PlayerCounter from './lib/PlayerCounter.svelte'
   import PlayerDetail from './lib/PlayerDetail.svelte'
-  import CommanderDamageMenu from './lib/CommanderDamageMenu.svelte'
+  import CommanderDamageRows from './lib/CommanderDamageRows.svelte'
+  import Modal from './lib/Modal.svelte'
   import ConfirmDialog from './lib/ConfirmDialog.svelte'
-  import { LAYOUTS, GRID_COLUMNS, type Player, type HistoryEntry, type CommanderCard } from './lib/types'
+  import type { Player } from './lib/types'
+  import { innerHeight, innerWidth } from 'svelte/reactivity/window'
+  import { arrange, DEFAULT_TABLE, shiftSeat, type TableOptions } from './lib/layout'
+  import { applyAction, describeChange, reverseAction, type Action, type Transaction } from './lib/actions'
+  import { Library } from './lib/library.svelte'
+  import { feedback, downloadFile, screenLock, tryMobileFullscreen } from './lib/platform'
+  import LiveTable from './lib/LiveTable.svelte'
+  import GameMenu from './lib/GameMenu.svelte'
+  import Restore from './lib/Restore.svelte'
   import {
-    appendHistory,
-    applyCommanderDamageDelta,
-    applyCommanderTaxDelta,
-    applyLifeDelta,
-    applyPoisonDelta,
+    MAX_HISTORY,
+    preferences,
     createPlayers,
-    renamePlayer as renamePlayerState,
     resetPlayers,
-    undoHistoryEntry,
     updatePlayerCommanders,
+    addCommanderSlot,
+    newGameId,
+    setCommanderController,
+    resolveLegacyDamage,
     type PlayerConfig,
   } from './lib/game'
-  import { requestHaptic } from './lib/feedback'
+  import { createPersistenceManager, type PersistenceStatus } from './lib/persistence'
+  import { exportGameBackup, exportPodBackup, type ReviewedBackup } from './lib/backup'
   import {
-    clearSavedState,
-    loadSavedPod,
-    loadSavedState,
+    loadSavedPodResult,
+    STORAGE_KEY,
+    MAX_TRACKS,
     saveSavedPod,
-    saveSavedState,
     type SavedPod,
+    type SavedState,
   } from './lib/storage'
 
-  const saved = loadSavedState()
+  const persistence = createPersistenceManager({ sessionId: newGameId() })
+  const loaded = persistence.load()
+  const saved = loaded.state
+  const loadedPod = loadSavedPodResult()
 
-  let players = $state<Player[]>(saved?.players ?? [])
-  let lastPod = $state<SavedPod | null>(loadSavedPod())
+  const library = new Library()
+  let setup = $state<SetupScreen>()
+  let table = $state.raw<TableOptions>(saved?.table ?? DEFAULT_TABLE)
+  let turn = $state.raw<SavedState['turn']>(saved?.turn)
+  let menu = $state(false)
+  let restoring = $state(false)
+  let players = $state.raw<Player[]>(saved?.players ?? [])
+  let originalPod = $state.raw<SavedPod | undefined>(saved?.originalPod)
+  let lastPod = $state.raw<SavedPod | null>(loadedPod.pod)
   let startingLife = $state(saved?.startingLife ?? 40)
   let phase = $state<'setup' | 'game'>(saved && saved.players.length > 0 ? 'game' : 'setup')
-  let history = $state<HistoryEntry[]>([])
+  let history = $state.raw<{ entry: Transaction; message: string }[]>([])
   let detailPlayerId = $state<number | null>(null)
   let damageMenuPlayerId = $state<number | null>(null)
-  let pendingAction = $state<'reset' | 'new' | null>(null)
+  let pendingAction = $state<'reset' | 'new' | 'takeover' | null>(null)
   let monarchId = $state<number | null>(saved?.monarchId ?? null)
   let initiativeId = $state<number | null>(saved?.initiativeId ?? null)
   let dayNight = $state<'day' | 'night'>(saved?.dayNight ?? 'day')
   let announcement = $state('')
-  let wakeLock: WakeLockSentinel | null = null
-
-  async function requestWakeLock() {
-    if (!('wakeLock' in navigator) || document.visibilityState !== 'visible') return
-    try {
-      wakeLock = await navigator.wakeLock.request('screen')
-    } catch {
-      // Wake lock is progressive enhancement and may be denied by the browser.
+  let persistenceStatus = $state<PersistenceStatus>(loaded.status)
+  let podStatus = $state(loadedPod.status)
+  let podPending = false
+  let collapsed = $state(false)
+  let clearPending = $state(false)
+  let exportError = $state('')
+  let gameId = $state(loaded.gameId ?? newGameId())
+  let interactionEpoch = $state(0)
+  const interactionKey = $derived(`${gameId}:${interactionEpoch}`)
+  const modalOpen = $derived(
+    menu || restoring || detailPlayerId !== null || damageMenuPlayerId !== null || pendingAction !== null
+  )
+  const stale = $derived(persistenceStatus === 'conflict')
+  const protectedRecord = $derived(persistenceStatus === 'invalid' || persistenceStatus === 'unsupported')
+  const protectedPod = $derived(podStatus === 'invalid' || podStatus === 'unsupported')
+  const storageMessage = $derived.by(() => {
+    if (stale) return 'Another tab changed the saved game. This tab is paused.'
+    if (protectedRecord)
+      return 'Saved game unreadable or from a newer version. Record kept. Playing in memory only.'
+    if (persistenceStatus === 'unavailable') {
+      if (clearPending) return 'Clearing failed. The old saved game may return after reload.'
+      return 'Saving is unavailable. Changes may be lost on reload.'
     }
-  }
-
-  async function releaseWakeLock() {
-    if (!wakeLock) return
-    await wakeLock.release()
-    wakeLock = null
-  }
+    if (protectedPod) return 'Saved pod unreadable or from a newer version. Original record kept.'
+    if (podStatus === 'unavailable') return 'The last pod could not be saved or loaded.'
+    return ''
+  })
+  $effect(() => {
+    storageMessage
+    collapsed = false
+  })
+  const wakeLock = screenLock()
+  const requestHaptic = (duration?: number) => feedback(table.haptics, duration)
 
   onMount(() => {
     const handleVisibilityChange = () => {
-      if (phase === 'game' && document.visibilityState === 'visible') void requestWakeLock()
+      wakeLock.setVisible(document.visibilityState === 'visible')
     }
     document.addEventListener('visibilitychange', handleVisibilityChange)
-    if (phase === 'game') void requestWakeLock()
+    const cancelPresses = () => { interactionEpoch += 1 }
+    document.addEventListener('fullscreenchange', cancelPresses)
+    const handleStorage = (event: StorageEvent) => {
+      const result = persistence.handleStorageEvent(event)
+      if (result.status === 'conflict') pauseForConflict()
+    }
+    window.addEventListener('storage', handleStorage)
+    wakeLock.setVisible(document.visibilityState === 'visible')
     return () => {
       document.removeEventListener('visibilitychange', handleVisibilityChange)
-      void releaseWakeLock()
+      document.removeEventListener('fullscreenchange', cancelPresses)
+      window.removeEventListener('storage', handleStorage)
+      wakeLock.dispose()
     }
   })
 
+  // Track the immutable game fields, never write on load or on an explicit tab handoff.
+  let skipSave = true
   $effect(() => {
-    if (phase === 'game') {
-      saveSavedState({ players, startingLife, monarchId, initiativeId, dayNight })
+    const snapshot = currentState()
+    const playing = phase === 'game'
+    if (skipSave) {
+      skipSave = false
+      return
     }
+    if (playing) untrack(() => persist(snapshot))
+  })
+
+  $effect(() => {
+    wakeLock.setActive(phase === 'game' && !stale)
   })
 
   function announce(message: string) {
     announcement = message
   }
 
-  function startGame(configs: PlayerConfig[], life: number) {
-    lastPod = {
-      players: configs.map(config => ({
-        ...config,
-        commanders: config.commanders.map(commander => ({ ...commander })),
-      })),
-      startingLife: life,
+  function pauseForConflict() {
+    persistenceStatus = 'conflict'
+    interactionEpoch += 1
+    detailPlayerId = null
+    damageMenuPlayerId = null
+    pendingAction = null
+    menu = false
+    restoring = false
+  }
+
+  function canEdit(): boolean {
+    if (protectedRecord) return true
+    if (stale) return false
+    if (persistence.check().status !== 'conflict') return true
+    pauseForConflict()
+    return false
+  }
+
+  function currentState(): SavedState {
+    return { gameId, players, startingLife, monarchId, initiativeId, dayNight, table, turn, originalPod }
+  }
+
+  function savePod() {
+    if (!podPending || !lastPod || protectedPod) return
+    if (podStatus === 'unavailable') {
+      podStatus = loadSavedPodResult().status
+      if (protectedPod || podStatus === 'unavailable') return
     }
-    saveSavedPod(lastPod)
-    startingLife = life
-    players = createPlayers(configs, life)
+    podPending = !saveSavedPod(lastPod)
+    podStatus = podPending ? 'unavailable' : 'loaded'
+  }
+
+  function persist(snapshot: SavedState) {
+    if (stale || protectedRecord) return
+    persistenceStatus = persistence.save(snapshot).status
+    if (stale) pauseForConflict()
+    else if (persistenceStatus === 'saved' && podStatus !== 'unavailable') savePod()
+  }
+
+  function retryStorage() {
+    if (phase === 'game') persist(currentState())
+    else if (clearPending) {
+      persistenceStatus = persistence.clear(gameId).status
+      clearPending = persistenceStatus !== 'saved'
+    } else if (!protectedRecord) persistenceStatus = persistence.load().status
+
+    if (stale) return pauseForConflict()
+    if (podPending && (phase === 'setup' || persistenceStatus === 'saved')) savePod()
+    else if (!podPending && podStatus === 'unavailable') {
+      const result = loadSavedPodResult()
+      lastPod = result.pod
+      podStatus = result.status
+    }
+  }
+
+  function takeover() {
+    const latest = persistence.takeover()
+    if (latest.status === 'unavailable' || latest.status === 'conflict') {
+      exportError = 'Cannot read the latest game yet. Try again when storage is available.'
+      return
+    }
+    skipSave = true
+    const state = latest.state
+    players = state?.players ?? []
+    table = state?.table ?? DEFAULT_TABLE
+    turn = state?.turn
+    originalPod = state?.originalPod
+    startingLife = state?.startingLife ?? 40
+    gameId = latest.gameId ?? newGameId()
+    monarchId = state?.monarchId ?? null
+    initiativeId = state?.initiativeId ?? null
+    dayNight = state?.dayNight ?? 'day'
+    phase = state ? 'game' : 'setup'
+    const pod = loadSavedPodResult()
+    lastPod = pod.pod
+    podStatus = pod.status
+    podPending = false
+    history = []
+    interactionEpoch += 1
+    persistenceStatus = latest.status
+    clearPending = false
+    exportError = ''
+    announce('Loaded the latest saved state.')
+  }
+
+  function download(json: string, filename: string) {
+    downloadFile(json, filename)
+    exportError = ''
+    announce('Download requested. Check your browser downloads.')
+  }
+
+  function downloadBackup() {
+    try {
+      const data = phase === 'setup' && lastPod ? exportPodBackup(lastPod) : exportGameBackup(currentState())
+      if (data.status !== 'exported') throw new Error('Invalid backup')
+      download(data.json, data.filename)
+    } catch {
+      exportError = 'Backup download is unavailable. You can still play.'
+    }
+  }
+
+  function downloadStoredRecord() {
+    try {
+      const raw = globalThis.localStorage.getItem(STORAGE_KEY)
+      if (raw === null) throw new Error('No saved record')
+      const json = JSON.stringify({ format: 'forty-life-unparsed-record', version: 1, raw }, null, 2)
+      download(json, 'forty-life-saved-record.json')
+    } catch {
+      exportError = 'The saved record could not be downloaded.'
+    }
+  }
+
+  function restore(backup: ReviewedBackup) {
+    if (backup.kind === 'pod') {
+      if (phase !== 'setup') return 'Open the setup screen to restore a pod.'
+      setup?.usePod(backup.pod)
+      restoring = false
+      return
+    }
+    if (protectedRecord || stale) return 'Resolve the existing saved record first.'
+    const state = { ...backup.state, originalPod: backup.pod }
+    const result = persistence.restore(state)
+    if (result.status === 'conflict') return pauseForConflict()
+    if (result.status !== 'saved') return 'Could not confirm the save. Your current table remains open.'
+    skipSave = true
+    gameId = state.gameId
+    players = state.players
+    table = state.table ?? DEFAULT_TABLE
+    startingLife = state.startingLife
+    turn = state.turn
+    originalPod = state.originalPod
+    monarchId = state.monarchId
+    initiativeId = state.initiativeId
+    dayNight = state.dayNight
+    history = []
+    interactionEpoch++
+    clearPending = false
+    podPending = false
+    persistenceStatus = 'saved'
+    phase = 'game'
+    menu = false
+    restoring = false
+    exportError = ''
+    announce('Backup restored.')
+  }
+
+  function startGame(pod: SavedPod) {
+    if (!canEdit()) return
+    lastPod = pod
+    originalPod = pod
+    table = pod.table ?? DEFAULT_TABLE
+    turn = undefined
+    podPending = true
+    clearPending = false
+    startingLife = pod.startingLife
+    interactionEpoch += 1
+    players = createPlayers(pod.players, startingLife, gameId)
     history = []
     monarchId = null
     initiativeId = null
     dayNight = 'day'
     phase = 'game'
-    void requestWakeLock()
+    tryMobileFullscreen()
   }
 
-  function pushHistory(entry: HistoryEntry) {
-    history = appendHistory(history, entry)
-  }
-
-  function updateLife(id: number, delta: number) {
-    const result = applyLifeDelta(players, id, delta)
+  function dispatch(action: Action) {
+    if (!canEdit()) return
+    const result = applyAction(players, action)
+    if (!result.entry) return
     players = result.players
-    if (result.appliedDelta !== 0) {
-      pushHistory({ type: 'life', playerId: id, delta: result.appliedDelta })
-      const player = players.find(candidate => candidate.id === id)
-      if (player) {
-        const direction = result.appliedDelta > 0 ? 'gained' : 'lost'
-        announce(
-          `${player.name} ${direction} ${Math.abs(result.appliedDelta)} life. ${player.life} life remaining.`
-        )
-      }
-      requestHaptic()
-    }
+    const message = describeChange(players, result.entry)
+    history = [...history.slice(1 - MAX_HISTORY), { entry: result.entry, message }]
+    announce(message)
+    requestHaptic()
   }
 
-  function updatePoison(id: number, delta: number) {
-    const result = applyPoisonDelta(players, id, delta)
-    players = result.players
-    if (result.appliedDelta !== 0) {
-      pushHistory({ type: 'poison', playerId: id, delta: result.appliedDelta })
-      const player = players.find(candidate => candidate.id === id)
-      if (player) announce(`${player.name} has ${player.poison} poison counters.`)
-      requestHaptic()
-    }
+  function updateCommanderDamage(playerId: number, commanderId: string, delta: number) {
+    dispatch({ type: 'commanderDamage', playerId, commanderId, delta })
   }
 
-  function updateCommanderDamage(id: number, opponentId: number, delta: number) {
-    const result = applyCommanderDamageDelta(players, id, opponentId, delta)
-    players = result.players
-    if (result.appliedDelta !== 0) {
-      pushHistory({ type: 'commanderDamage', playerId: id, opponentId, delta: result.appliedDelta })
-      const player = players.find(candidate => candidate.id === id)
-      const opponent = players.find(candidate => candidate.id === opponentId)
-      if (player && opponent) {
-        announce(
-          `${player.name} has ${player.commanderDamage[opponentId] ?? 0} commander damage from ${opponent.name}.`
-        )
-      }
-      requestHaptic()
-    }
+  function editPlayer(player: Player, config: PlayerConfig) {
+    if (!canEdit()) return
+    const next = players.map((p) =>
+      p !== player
+        ? p
+        : {
+            ...p,
+            ...preferences(config),
+            name: config.name,
+            color: config.color,
+          }
+    )
+    players = updatePlayerCommanders(next, player.id, config.commanders, gameId)
   }
 
-  function updateCommanderTax(id: number, commanderIndex: number, delta: number) {
-    const result = applyCommanderTaxDelta(players, id, commanderIndex, delta)
-    players = result.players
-    if (result.appliedDelta !== 0) {
-      pushHistory({ type: 'commanderTax', playerId: id, commanderIndex, delta: result.appliedDelta })
-      const player = players.find(candidate => candidate.id === id)
-      if (player) {
-        const commander = player.commanders[commanderIndex]?.name ?? 'Commander'
-        announce(`${player.name}, ${commander} commander tax is ${player.commanderTax[commanderIndex] ?? 0}.`)
-      }
-      requestHaptic()
-    }
+  function toggleCounter(player: Player, name: string) {
+    if (!canEdit()) return
+    const current = player.counters ?? []
+    const found = current.find((c) => c.name.toLowerCase() === name.toLowerCase())
+    if (found?.value || (!found && current.length >= MAX_TRACKS)) return
+    const counters = found ? current.filter((c) => c !== found) : [...current, { name, value: 0 }]
+    if (found)
+      history = history.filter(
+        ({ entry }) => entry.type !== 'track' || entry.playerId !== player.id || entry.name !== found.name
+      )
+    players = players.map((p) => (p === player ? { ...p, counters } : p))
   }
 
-  function renamePlayer(id: number, name: string) {
-    players = renamePlayerState(players, id, name)
-  }
-
-  function updateCommanders(id: number, commanders: CommanderCard[]) {
-    players = updatePlayerCommanders(players, id, commanders)
+  function toggleOut(player: Player) {
+    if (!canEdit()) return
+    players = players.map((p) => (p === player ? { ...p, out: !p.out } : p))
+    if (turn?.playerId === player.id) turn = undefined
+    detailPlayerId = null
+    announce(player.name + (player.out ? ' reinstated.' : ' marked eliminated.'))
   }
 
   function setMonarch(id: number) {
-    const player = players.find(candidate => candidate.id === id)
+    if (!canEdit()) return
+    const player = players.find((candidate) => candidate.id === id)
     const takingMonarch = monarchId !== id
     monarchId = takingMonarch ? id : null
-    if (player) announce(takingMonarch ? `${player.name} is the monarch.` : `${player.name} is no longer the monarch.`)
+    if (player)
+      announce(takingMonarch ? `${player.name} is the monarch.` : `${player.name} is no longer the monarch.`)
     requestHaptic()
   }
 
   function setInitiative(id: number) {
-    const player = players.find(candidate => candidate.id === id)
+    if (!canEdit()) return
+    const player = players.find((candidate) => candidate.id === id)
     const takingInitiative = initiativeId !== id
     initiativeId = takingInitiative ? id : null
     if (player) {
-      announce(takingInitiative ? `${player.name} has the initiative.` : `${player.name} no longer has the initiative.`)
+      announce(
+        takingInitiative
+          ? `${player.name} has the initiative.`
+          : `${player.name} no longer has the initiative.`
+      )
     }
     requestHaptic()
   }
 
   function toggleDayNight() {
+    if (!canEdit()) return
     dayNight = dayNight === 'day' ? 'night' : 'day'
     announce(`It is now ${dayNight}.`)
     requestHaptic()
   }
 
   function undo() {
+    if (!canEdit()) return
     if (history.length === 0) return
-    const entry = history[history.length - 1]
-    const player = players.find(candidate => candidate.id === entry.playerId)
+    const { entry } = history[history.length - 1]
+    const player =
+      entry.type === 'group' ? null : players.find((candidate) => candidate.id === entry.playerId)
     history = history.slice(0, -1)
-    players = undoHistoryEntry(players, entry)
-    const label = entry.type === 'commanderDamage'
-      ? 'commander damage'
-      : entry.type === 'commanderTax'
-        ? 'commander tax'
-        : entry.type
+    players = reverseAction(players, entry)
+    let label: string = entry.type
+    if ('commanderId' in entry) {
+      const owner = players.find((p) => p.commanders.some((c) => c.id === entry.commanderId))
+      const slot = owner?.commanders.findIndex((c) => c.id === entry.commanderId) ?? -1
+      label = entry.type === 'commanderDamage' ? 'commander damage' : 'commander tax'
+      if (owner && slot >= 0) label += ` (${owner.name}, slot ${slot + 1})`
+    }
     announce(`Undid the last ${label} change${player ? ` for ${player.name}` : ''}.`)
     requestHaptic()
   }
 
+  function allocateDamage(recipientId: number, ownerId: number, allocations: Record<string, number>) {
+    if (!canEdit()) return
+    const resolved = resolveLegacyDamage(players, recipientId, ownerId, allocations)
+    if (resolved === players) return
+    players = resolved
+    history = history.filter(
+      ({ entry }) =>
+        entry.type !== 'commanderDamage' ||
+        entry.playerId !== recipientId ||
+        !(entry.commanderId in allocations)
+    )
+    announce('Legacy commander damage allocated. Prior changes to those damage totals cannot be undone.')
+  }
+
   function resetGame() {
+    if (!canEdit()) return
+    interactionEpoch += 1
+    detailPlayerId = null
+    damageMenuPlayerId = null
+    menu = false
+    turn = undefined
     players = resetPlayers(players, startingLife)
     history = []
     monarchId = null
@@ -221,7 +435,20 @@
   }
 
   function newGame() {
-    clearSavedState()
+    if (!canEdit()) return
+    interactionEpoch += 1
+    detailPlayerId = null
+    damageMenuPlayerId = null
+    menu = false
+    turn = undefined
+    const nextId = newGameId()
+    if (!protectedRecord) {
+      persistenceStatus = persistence.clear(nextId).status
+      if (stale) return pauseForConflict()
+      clearPending = persistenceStatus !== 'saved'
+    }
+    originalPod = undefined
+    gameId = nextId
     players = []
     history = []
     monarchId = null
@@ -229,159 +456,182 @@
     dayNight = 'day'
     announcement = ''
     phase = 'setup'
-    void releaseWakeLock()
   }
 
-  const layout = $derived(LAYOUTS[players.length] ?? LAYOUTS[4])
-  const detailPlayer = $derived(players.find(p => p.id === detailPlayerId) ?? null)
-  const detailRotate = $derived.by(() => {
-    if (detailPlayerId === null) return false
-    let idx = 0
-    for (const row of layout) {
-      for (let i = 0; i < row.count; i++, idx++) {
-        if (players[idx]?.id === detailPlayerId) return row.rotate
-      }
-    }
-    return false
-  })
-  const damageMenuPlayer = $derived(players.find(p => p.id === damageMenuPlayerId) ?? null)
-  const damageMenuRotate = $derived.by(() => {
-    if (damageMenuPlayerId === null) return false
-    let idx = 0
-    for (const row of layout) {
-      for (let i = 0; i < row.count; i++, idx++) {
-        if (players[idx]?.id === damageMenuPlayerId) return row.rotate
-      }
-    }
-    return false
-  })
+  const plan = $derived(
+    arrange(players.length, table.layout, (innerHeight.current ?? 0) > (innerWidth.current ?? 0))
+  )
+  function seatAngle(player: Player) {
+    const i = players.indexOf(player)
+    return ((plan.seats[i]?.angle ?? 0) + (player.rotation ?? 0)) % 360
+  }
+  const detailPlayer = $derived(players.find((p) => p.id === detailPlayerId) ?? null)
+  const damageMenuPlayer = $derived(players.find((p) => p.id === damageMenuPlayerId) ?? null)
 </script>
 
 <main
-  class="h-dvh w-full overflow-hidden bg-bg"
+  class="relative flex h-dvh flex-col w-full overflow-hidden bg-bg"
   style="padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)"
 >
   <span class="sr-only" aria-live="polite" aria-atomic="true" data-game-announcement>
     {announcement}
   </span>
-  {#if phase === 'setup'}
-    <SetupScreen {lastPod} onStart={startGame} />
-  {:else}
-    <div class="relative h-full w-full">
-      <div
-        class="grid h-full w-full"
-        style:grid-template-columns="repeat({GRID_COLUMNS}, minmax(0, 1fr))"
-        style:grid-template-rows="repeat({layout.length}, minmax(0, 1fr))"
-      >
-        {#each layout as row, rowIndex (rowIndex)}
-          {@const startIndex = layout.slice(0, rowIndex).reduce((sum, r) => sum + r.count, 0)}
-          {#each { length: row.count } as _, i (i)}
-            {@const player = players[startIndex + i]}
-            {#if player}
-              <div style:grid-column="span {GRID_COLUMNS / row.count}">
-                <PlayerCounter
-                  {player}
-                  rotate={row.rotate}
-                  opponents={players.filter(p => p.id !== player.id)}
-                  isMonarch={monarchId === player.id}
-                  isInitiative={initiativeId === player.id}
-                  onChange={delta => updateLife(player.id, delta)}
-                  onOpenDetail={() => (detailPlayerId = player.id)}
-                  onQuickDamage={(opponentId, delta) => updateCommanderDamage(player.id, opponentId, delta)}
-                  onOpenDamageMenu={() => (damageMenuPlayerId = player.id)}
-                />
-              </div>
-            {/if}
-          {/each}
-        {/each}
-      </div>
-
-      <div
-        class="pointer-events-none absolute inset-0 z-30 transition-colors duration-700"
-        style:background-color={dayNight === 'night' ? 'rgba(30, 27, 75, 0.45)' : 'transparent'}
-      ></div>
-
-      <div class="pointer-events-none absolute inset-x-0 top-1/2 z-50 flex -translate-y-1/2 justify-center px-2">
-        <div
-          class="pointer-events-auto flex items-center rounded-full border border-white/15 bg-black/65 p-1 shadow-lg backdrop-blur-md"
-          role="toolbar"
-          aria-label="Game controls"
-        >
-          <button
-            type="button"
-            aria-label="Undo"
-            title="Undo"
-            class="game-tool"
-            onclick={undo}
-            disabled={history.length === 0}
-          >
-            <Undo2 size={17} strokeWidth={2.25} />
-          </button>
-          <button
-            type="button"
-            aria-label="Reset life"
-            title="Reset life"
-            class="game-tool"
-            onclick={() => (pendingAction = 'reset')}
-          >
-            <RotateCcw size={17} strokeWidth={2.25} />
-          </button>
-          <button
-            type="button"
-            aria-label="New game"
-            title="New game"
-            class="game-tool"
-            onclick={() => (pendingAction = 'new')}
-          >
-            <FilePlus2 size={17} strokeWidth={2.25} />
-          </button>
-          <span class="mx-1 h-5 w-px bg-white/15" aria-hidden="true"></span>
-          <button
-            type="button"
-            aria-label={dayNight === 'day' ? 'Switch to night' : 'Switch to day'}
-            title={dayNight === 'day' ? 'Day' : 'Night'}
-            aria-pressed={dayNight === 'night'}
-            class="game-tool {dayNight === 'night' ? '!bg-indigo-400/25 !text-indigo-100' : ''}"
-            onclick={toggleDayNight}
-          >
-            {#if dayNight === 'day'}
-              <Sun size={17} strokeWidth={2.25} />
-            {:else}
-              <Moon size={17} strokeWidth={2.25} />
-            {/if}
-          </button>
+  {#if storageMessage || exportError}
+    <aside class="max-h-[32dvh] shrink-0 overflow-auto bg-amber-950 px-3 text-sm text-amber-100">
+      <div class="mx-auto flex max-w-2xl items-start gap-2">
+        <div class="min-w-0 flex-1 py-2">
+          <p role="status" aria-live="polite" class={{ truncate: collapsed }}>{storageMessage} {exportError}</p>
+          {#if !collapsed}
+            <div class="mt-1 flex flex-wrap gap-2">
+              {#if stale}
+                <button
+                  type="button"
+                  class="min-h-11 underline"
+                  onclick={(event) => {
+                    event.currentTarget.focus()
+                    pendingAction = 'takeover'
+                  }}
+                >
+                  Review takeover
+                </button>
+              {:else if persistenceStatus === 'unavailable' || podStatus === 'unavailable'}
+                <button type="button" class="min-h-11 underline" onclick={retryStorage}>Retry storage</button>
+              {/if}
+              {#if protectedRecord}
+                <button type="button" class="min-h-11 underline" onclick={downloadStoredRecord}>
+                  Download saved record
+                </button>
+              {/if}
+              {#if phase === 'game'}
+                <button type="button" class="min-h-11 underline" onclick={downloadBackup}>
+                  Download backup
+                </button>
+              {/if}
+            </div>
+          {/if}
         </div>
+        <button
+          type="button"
+          class="grid size-11 place-items-center"
+          aria-expanded={!collapsed}
+          aria-label="Storage options"
+          title="Storage options"
+          onclick={() => {
+            collapsed = !collapsed
+          }}
+        >
+          {#if collapsed}<ChevronDown size={18} />{:else}<ChevronUp size={18} />{/if}
+        </button>
       </div>
-
+    </aside>
+  {/if}
+  {#if phase === 'setup'}
+    <SetupScreen
+      bind:this={setup}
+      {library}
+      defaults={table}
+      {lastPod}
+      onStart={startGame}
+      onExport={downloadBackup}
+      onRestore={() => (restoring = true)}
+    />
+  {:else}
+    <div class="relative min-h-0 w-full flex-1" style="container: board / size">
+      <LiveTable
+        {players}
+        {table}
+        {plan}
+        {turn}
+        {dayNight}
+        {initiativeId}
+        {monarchId}
+        interactionKey={interactionKey + ':' + modalOpen}
+        disabled={stale}
+        canUndo={history.length > 0}
+        onLife={(playerId, delta) => dispatch({ type: 'life', playerId, delta })}
+        onDetails={(id) => (detailPlayerId = id)}
+        onDamage={updateCommanderDamage}
+        onMenuDamage={(id) => (damageMenuPlayerId = id)}
+        onUndo={undo}
+        onMenu={() => (menu = true)}
+        onDayNight={toggleDayNight}
+      />
+      {#if menu}
+        <GameMenu
+          {players}
+          {table}
+          {turn}
+          {announcement}
+          {exportError}
+          history={history.map((e) => e.message)}
+          onGroup={(ids, delta) => dispatch({ type: 'group', ids, delta })}
+          onUndo={undo}
+          onSettings={(value) => {
+            if (canEdit()) table = value
+          }}
+          onTurn={(value) => {
+            if (canEdit()) turn = value
+          }}
+          onExport={downloadBackup}
+          onRestore={() => (restoring = true)}
+          onConfirm={(action) => (pendingAction = action)}
+          onClose={() => (menu = false)}
+        />
+      {/if}
       {#if detailPlayer}
         <PlayerDetail
           player={detailPlayer}
-          opponents={players.filter(p => p.id !== detailPlayer.id)}
-          rotate={detailRotate}
+          opponents={players}
+          angle={seatAngle(detailPlayer)}
+          {library}
+          onEdit={(config) => editPlayer(detailPlayer, config)}
+          onToggle={(name) => toggleCounter(detailPlayer, name)}
+          onTrack={(name, delta) => dispatch({ type: 'track', playerId: detailPlayer.id, name, delta })}
+          onSwap={(target) => {
+            if (canEdit()) players = shiftSeat(players, players.indexOf(detailPlayer), target)
+          }}
+          onToggleOut={() => toggleOut(detailPlayer)}
           isMonarch={monarchId === detailPlayer.id}
           isInitiative={initiativeId === detailPlayer.id}
           onClose={() => (detailPlayerId = null)}
-          onLifeChange={delta => updateLife(detailPlayer.id, delta)}
-          onPoisonChange={delta => updatePoison(detailPlayer.id, delta)}
-          onCommanderDamageChange={(opponentId, delta) =>
-            updateCommanderDamage(detailPlayer.id, opponentId, delta)}
-          onCommanderTaxChange={(commanderIndex, delta) =>
-            updateCommanderTax(detailPlayer.id, commanderIndex, delta)}
-          onRename={name => renamePlayer(detailPlayer.id, name)}
-          onCommandersChange={cards => updateCommanders(detailPlayer.id, cards)}
+          onLifeChange={(delta) => dispatch({ type: 'life', playerId: detailPlayer.id, delta })}
+          onPoisonChange={(delta) => dispatch({ type: 'poison', playerId: detailPlayer.id, delta })}
+          onCommanderDamageChange={(commanderId, delta) =>
+            updateCommanderDamage(detailPlayer.id, commanderId, delta)}
+          onCommanderTaxChange={(commanderId, delta) =>
+            dispatch({ type: 'commanderTax', playerId: detailPlayer.id, commanderId, delta })}
+          onAddCommander={() => {
+            if (canEdit()) players = addCommanderSlot(players, detailPlayer.id, gameId)
+          }}
+          onControllerChange={(commanderId, controllerId) => {
+            if (canEdit()) players = setCommanderController(players, commanderId, controllerId)
+          }}
+          onExport={downloadBackup}
+          {exportError}
+          {announcement}
+          onResolveLegacy={(ownerId, allocations) => allocateDamage(detailPlayer.id, ownerId, allocations)}
           onSetMonarch={() => setMonarch(detailPlayer.id)}
           onSetInitiative={() => setInitiative(detailPlayer.id)}
         />
       {/if}
 
       {#if damageMenuPlayer}
-        <CommanderDamageMenu
-          player={damageMenuPlayer}
-          opponents={players.filter(p => p.id !== damageMenuPlayer.id)}
-          rotate={damageMenuRotate}
+        <Modal
+          title="Commander damage"
+          description="Damage taken by {damageMenuPlayer.name}; 21 from one commander is lethal."
+          angle={seatAngle(damageMenuPlayer)}
           onClose={() => (damageMenuPlayerId = null)}
-          onQuickDamage={(opponentId, delta) => updateCommanderDamage(damageMenuPlayer.id, opponentId, delta)}
-        />
+        >
+          <span class="sr-only" aria-live="polite" aria-atomic="true">{announcement}</span>
+          <CommanderDamageRows
+            player={damageMenuPlayer}
+            opponents={players}
+            onResolveLegacy={(ownerId, allocations) =>
+              allocateDamage(damageMenuPlayer.id, ownerId, allocations)}
+            onQuickDamage={(commanderId, delta) =>
+              updateCommanderDamage(damageMenuPlayer.id, commanderId, delta)}
+          />
+        </Modal>
       {/if}
 
       {#if pendingAction === 'reset'}
@@ -410,28 +660,21 @@
       {/if}
     </div>
   {/if}
+  {#if restoring}
+    <Restore playing={phase === 'game'} onConfirm={restore} onClose={() => (restoring = false)} />
+  {/if}
+  {#if pendingAction === 'takeover'}
+    <ConfirmDialog
+      title="Take control of saving?"
+      message="Load the latest saved game and discard this tab's unsaved changes and Undo history. No games will be merged or overwritten."
+      confirmLabel="Take control"
+      onCancel={() => {
+        pendingAction = null
+      }}
+      onConfirm={() => {
+        pendingAction = null
+        takeover()
+      }}
+    />
+  {/if}
 </main>
-
-<style>
-  .game-tool {
-    display: flex;
-    height: 2rem;
-    width: 2rem;
-    align-items: center;
-    justify-content: center;
-    border-radius: 9999px;
-    color: rgb(255 255 255 / 0.72);
-    transition: background-color 150ms, color 150ms, opacity 150ms;
-  }
-
-  .game-tool:hover,
-  .game-tool:focus-visible {
-    background: rgb(255 255 255 / 0.12);
-    color: white;
-    outline: none;
-  }
-
-  .game-tool:disabled {
-    opacity: 0.28;
-  }
-</style>
