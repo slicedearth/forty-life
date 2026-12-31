@@ -30,7 +30,7 @@ export default defineConfig({
     },
   ],
   webServer: {
-    command: isCI ? 'npm run preview:test' : 'npm run build && npm run preview:test',
+    command: isCI ? 'node tools/local-header-server.ts 4174' : 'npm run build && node tools/local-header-server.ts 4174',
     url: baseURL,
     reuseExistingServer: false,
     timeout: 120_000,
