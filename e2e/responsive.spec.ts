@@ -56,12 +56,14 @@ test('compact seats keep long totals, signs and status badges clear of each othe
   await expect(player.locator('.status-chip')).toHaveCount(4)
   await expect(player.locator('[data-life-total]')).toHaveText('-9999')
   await page.screenshot({ path: info.outputPath('dense-status.png'), scale:'css' })
-  const problems = await player.evaluate(cell => {
+  const checkReadouts = () => player.evaluate(cell => {
     const readouts = [...cell.querySelectorAll<HTMLElement>(
       '[data-player-name], .status-chip, [data-life-total], [data-life-row] svg, .icon-tool, .icon-tool span'
     )]
     const bounds = cell.getBoundingClientRect()
     const errors = []
+    const status = cell.querySelector<HTMLElement>('[data-player-status]')!
+    if (status.scrollWidth > status.clientWidth + 1) errors.push('clipped status row')
     for (const [i, el] of readouts.entries()) {
       const box = el.getBoundingClientRect()
       const label = el.title || el.textContent
@@ -78,7 +80,13 @@ test('compact seats keep long totals, signs and status badges clear of each othe
     }
     return errors
   })
-  expect(problems).toEqual([])
+  expect(await checkReadouts()).toEqual([])
+  // Fixed-width glyphs also exercise wrapping on hosts with narrower default fonts.
+  await player.evaluate(cell => { cell.style.fontFamily = '"Liberation Mono", monospace' })
+  for (const [width, height] of [[667, 320], [715, 296]]) {
+    await page.setViewportSize({ width, height })
+    expect(await checkReadouts(), `wide text at ${width}x${height}`).toEqual([])
+  }
 })
 
 test('2-6 seats stay usable at narrow widths and short heights with enlarged text', async ({ page }, testInfo) => {
@@ -171,16 +179,27 @@ test('browser zoom remains available over the game after exiting full screen', a
   expect(box!.y).toBeGreaterThanOrEqual(25)
   expect(box!.y + box!.height).toBeLessThanOrEqual(page.viewportSize()!.height - 19)
   await page.keyboard.press('Escape')
+  await expect(page.getByRole('dialog')).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Undo' })).toBeDisabled()
   const life = page.getByRole('button', { name: "Decrease Player 2's life" })
   await expect(life).toHaveCSS('touch-action', 'pinch-zoom')
-  const centre = await life.evaluate(button => {
-    const rect = button.getBoundingClientRect()
-    return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 }
-  })
-  await cdp.send('Input.synthesizePinchGesture', { ...centre, scaleFactor: 2, gestureSourceType: 'touch' })
+  // Start both fingers on the same life control. Chromium's synthetic pinch
+  // chooses a platform-specific span that can start on two different seats.
+  const rect = await life.boundingBox()
+  if (!rect) throw new Error('Missing life control')
+  const fingers = (spread: number) => [-1, 1].map((direction, id) => ({
+    id: id + 1,
+    x: rect.x + rect.width / 2,
+    y: rect.y + rect.height * (0.5 + direction * spread),
+  }))
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: fingers(0.25) })
+  for (let step = 1; step <= 10; step++) {
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: fingers(0.25 + step / 10) })
+  }
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
   await expect.poll(() => page.evaluate(() => visualViewport?.scale)).toBeGreaterThan(1.3)
   await cdp.send('Emulation.setPageScaleFactor', { pageScaleFactor: 1 })
+  await expect(page.locator('[data-life-total]')).toHaveText(Array(6).fill('40'))
   await expect(page.getByRole('button', { name: 'Undo' })).toBeDisabled()
 })
 

@@ -230,7 +230,7 @@
     {/if}
     {#if highestCommanderTax > 0}
       <span
-        class="absolute -top-1.5 -right-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-cyan-700 px-0.5 text-[9px] font-bold text-white shadow-sm"
+        class="tool-count absolute -top-1.5 -right-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-cyan-700 px-0.5 text-[9px] font-bold text-white shadow-sm"
         title="Highest commander tax"
       >
         +{highestCommanderTax}
@@ -302,7 +302,7 @@
       <Swords size={16} strokeWidth={2.25} />
       {#if worstCommanderDamage > 0}
         <span
-          class="absolute -top-1.5 -right-1.5 flex h-4 min-w-4 px-0.5 items-center justify-center rounded-full text-[10px] font-bold text-white {worstCommanderDamage >=
+          class="tool-count absolute -top-1.5 -right-1.5 flex h-4 min-w-4 px-0.5 items-center justify-center rounded-full text-[10px] font-bold text-white {worstCommanderDamage >=
           21
             ? 'bg-red-600'
             : 'bg-orange-600'}"
@@ -739,6 +739,37 @@
       bottom: 6px;
       right: 50%;
       transform: translateX(50%);
+    }
+  }
+  /* A wide name and four badges can need two lines above the centred total. */
+  @container (180px <= width < 260px) and (128px <= height <= 224px) {
+    .counter-readout {
+      --readout: min(22cqw, 100cqh - 88px);
+    }
+    .player-meta-row {
+      top: 0;
+      bottom: calc(50% + var(--readout) / 2 + 2px);
+      height: auto;
+      flex-wrap: wrap;
+      align-content: center;
+      gap: 1px 4px;
+    }
+    .player-name {
+      height: auto;
+      font-size: 0.875rem;
+      line-height: 1.15;
+    }
+    .status-row {
+      height: 20px;
+    }
+    .status-chip {
+      height: 100%;
+      padding-inline: 3px;
+    }
+    .tool-count {
+      top: auto;
+      bottom: -4px;
+      right: -4px;
     }
   }
   @container (min-width: 280px) and (184px <= height <= 224px) {

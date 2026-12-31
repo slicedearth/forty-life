@@ -40,6 +40,38 @@ describe('owned presses', () => {
     expect(onStep).toHaveBeenCalledExactlyOnceWith(1)
   })
 
+  it('does not turn a spread inside two controls into taps when zoom is unavailable', () => {
+    const step = vi.fn()
+    const first = createPress({ onStep: step })
+    const second = createPress({ onStep: step })
+    const a = pointer(1)
+    const b = pointer(2)
+    first.start(a, 1)
+    second.start(b, 1)
+    first.move({ ...a, clientY: 20 })
+    first.end(a)
+    second.end({ ...b, clientY: 80 })
+    vi.advanceTimersByTime(600)
+    expect(step).not.toHaveBeenCalled()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('allows normal touch drift but stops a hold on a drag inside the button', () => {
+    const step = vi.fn()
+    const press = createPress({ onStep: step })
+    const event = pointer()
+    press.start(event, 1)
+    press.move({ ...event, clientX: 54 })
+    press.end({ ...event, clientX: 56 })
+    press.start(event, -1)
+    vi.advanceTimersByTime(450)
+    press.move({ ...event, clientX: 75 })
+    vi.advanceTimersByTime(600)
+    press.end(event)
+    expect(step.mock.calls).toEqual([[1], [-5]])
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
   it('rejects a second pointer and ignores its release without replacing the owner', () => {
     const step = vi.fn()
     const press = createPress({ onStep: step })

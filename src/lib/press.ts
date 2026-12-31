@@ -7,6 +7,7 @@ interface CaptureTarget {
 
 interface PointerInput {
   pointerId: number
+  pointerType: string
   currentTarget: EventTarget | CaptureTarget | null
   button: number
   clientX: number
@@ -18,9 +19,20 @@ interface PressOptions {
   isEnabled?: () => boolean
 }
 
+// A touch can move well inside a large life button without triggering pointercancel.
+const TOUCH_DRIFT_PX = 16
+
 /** A controller owns one pointer; share it between a player's +/- life buttons. */
 export function createPress({ onStep, isEnabled = () => true }: PressOptions) {
-  let active: { pointerId: number; target: CaptureTarget; direction: 1 | -1; held: boolean; scale: number } | undefined
+  let active: {
+    pointerId: number
+    target: CaptureTarget
+    direction: 1 | -1
+    held: boolean
+    scale: number
+    startX: number
+    startY: number
+  } | undefined
   let timeout: ReturnType<typeof setTimeout> | undefined
   let interval: ReturnType<typeof setInterval> | undefined
   let destroyed = false
@@ -46,8 +58,10 @@ export function createPress({ onStep, isEnabled = () => true }: PressOptions) {
     }
   }
 
-  function inside(event: PointerInput, target: CaptureTarget) {
-    const rect = target.getBoundingClientRect()
+  function withinPress(event: PointerInput, owner: NonNullable<typeof active>) {
+    if (event.pointerType === 'touch' &&
+      Math.hypot(event.clientX - owner.startX, event.clientY - owner.startY) > TOUCH_DRIFT_PX) return false
+    const rect = owner.target.getBoundingClientRect()
     return event.clientX >= rect.left && event.clientX <= rect.right
       && event.clientY >= rect.top && event.clientY <= rect.bottom
   }
@@ -60,7 +74,10 @@ export function createPress({ onStep, isEnabled = () => true }: PressOptions) {
     } catch {
       return false
     }
-    const owner = { pointerId: event.pointerId, target, direction, held: false, scale: scale() }
+    const owner = {
+      pointerId: event.pointerId, target, direction, held: false, scale: scale(),
+      startX: event.clientX, startY: event.clientY,
+    }
     active = owner
     timeout = setTimeout(() => {
       timeout = undefined
@@ -86,7 +103,7 @@ export function createPress({ onStep, isEnabled = () => true }: PressOptions) {
   function end(event: PointerInput) {
     if (!active || active.pointerId !== event.pointerId) return
     const owner = active
-    const tap = !owner.held && inside(event, owner.target) && valid(owner)
+    const tap = !owner.held && withinPress(event, owner) && valid(owner)
     reset()
     if (tap) onStep(owner.direction)
   }
@@ -98,7 +115,7 @@ export function createPress({ onStep, isEnabled = () => true }: PressOptions) {
   }
 
   function move(event: PointerInput) {
-    if (active?.pointerId !== event.pointerId || (valid(active) && inside(event, active.target))) return false
+    if (active?.pointerId !== event.pointerId || (valid(active) && withinPress(event, active))) return false
     return cancel(event)
   }
 
